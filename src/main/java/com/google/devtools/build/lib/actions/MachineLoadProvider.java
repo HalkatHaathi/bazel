@@ -13,6 +13,8 @@
 // limitations under the License.
 package com.google.devtools.build.lib.actions;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.devtools.build.lib.jni.JniLoader;
 import com.google.devtools.build.lib.unix.ProcMeminfoParser;
 import com.google.devtools.build.lib.util.OS;
 import com.sun.management.OperatingSystemMXBean;
@@ -58,12 +60,52 @@ public class MachineLoadProvider {
         // Silently ignore and fallback.
       }
     }
+    if (OS.getCurrent() == OS.DARWIN) {
+      // On macOS the OS bean only reports pages that nothing uses. That stays close to zero because
+      // the kernel keeps reclaimable memory (inactive, purgeable and speculative pages) around.
+      // Ask the kernel which share of memory is actually available instead.
+      systemMemoryUsageMb =
+          memoryUsageMbFromAvailablePercent(
+              osBean.getTotalMemorySize(), getMemoryAvailablePercentOnMacOs());
+    }
     if (systemMemoryUsageMb < 0) {
-      // In case we aren't running on Linux or reading /proc/meminfo failed, fall back to
-      // the OS bean.
+      // In case we aren't running on Linux or macOS, or reading the memory statistics failed, fall
+      // back to the OS bean.
       systemMemoryUsageMb =
           (osBean.getTotalMemorySize() - osBean.getFreeMemorySize()) / (1024 * 1024);
     }
     return systemMemoryUsageMb;
   }
+
+  /**
+   * Computes the memory usage in MB from the total physical memory and the percentage of it that is
+   * available (free or reclaimable). Returns -1 if the percentage is unknown or invalid.
+   */
+  @VisibleForTesting
+  static long memoryUsageMbFromAvailablePercent(long totalMemoryBytes, int availablePercent) {
+    if (availablePercent < 0 || availablePercent > 100 || totalMemoryBytes < 0) {
+      return -1;
+    }
+    long totalMb = totalMemoryBytes / (1024 * 1024);
+    return totalMb * (100 - availablePercent) / 100;
+  }
+
+  /** Returns the percentage of memory the kernel reports as available, or -1 if unknown. */
+  private static int getMemoryAvailablePercentOnMacOs() {
+    try {
+      JniLoader.loadJni();
+      if (JniLoader.getJniLoadError() != null) {
+        return -1;
+      }
+      return getMemoryAvailablePercentNative();
+    } catch (UnsatisfiedLinkError e) {
+      return -1;
+    }
+  }
+
+  /**
+   * Returns the share (0-100) of physical memory the macOS kernel considers available, as reported
+   * by the sysctl {@code kern.memorystatus_level}, or -1 on failure.
+   */
+  private static native int getMemoryAvailablePercentNative();
 }
